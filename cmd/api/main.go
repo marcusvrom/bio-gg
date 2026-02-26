@@ -36,10 +36,13 @@ func main() {
 	// ── Routes ────────────────────────────────────────────────────────────────
 	r.Get("/health", handlers.Health(db))
 
-	// TODO (next iterations):
-	//   r.Route("/auth",     func(r chi.Router) { ... }) ← Discord OAuth2
-	//   r.Route("/u/{user}", func(r chi.Router) { ... }) ← Profile page
-	//   r.Route("/api",      func(r chi.Router) { ... }) ← REST endpoints
+	// Discord OAuth2 — gate to all authenticated features.
+	r.Get("/auth/discord", handlers.DiscordLogin(cfg))
+	r.Get("/auth/discord/callback", handlers.DiscordCallback(cfg, db))
+	r.Post("/auth/logout", handlers.Logout())
+
+	// Public profile page — single DynamoDB Query returns everything.
+	r.Get("/u/{username}", handlers.GetProfile(db))
 
 	// ── Server ────────────────────────────────────────────────────────────────
 	srv := &http.Server{

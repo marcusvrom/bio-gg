@@ -17,6 +17,11 @@ junto com o código — leia este arquivo com o código aberto ao lado.
 7. [Decisões de dependências](#7-decisões-de-dependências)
 8. [Histórico de decisões](#8-histórico-de-decisões)
 
+> **Versão deste documento:** v0.2.0 (2026-02-26) — adicionados
+> `internal/session`, `internal/handlers/auth`, `internal/handlers/profile`,
+> `internal/repository/profile`, `pkg/riotclient/client`,
+> `pkg/riotclient/workerpool`.
+
 ---
 
 ## 1. Estrutura de módulo Go
@@ -269,8 +274,178 @@ clientes de API externa (`riotclient`, `discordclient`) porque eles são agnóst
 É uma distinção semântica: `internal/` é "implementação da Bio.gg", `pkg/` é
 "bibliotecas que a Bio.gg usa e que outros também poderiam usar".
 
-Os pacotes `pkg/riotclient` e `pkg/discordclient` serão implementados nas próximas
-iterações.
+O pacote `pkg/discordclient` será implementado nas próximas iterações.
+`pkg/riotclient` está implementado — veja a seção abaixo.
+
+---
+
+---
+
+## 4b. Novos pacotes em `internal/` (v0.2.0)
+
+### `internal/session/session.go`
+
+**Por que sessão stateless (cookie assinado) em vez de sessão server-side:**
+Em sessões server-side (Redis, DynamoDB) o servidor precisa de uma leitura de banco
+em *toda* requisição para validar o token. No cookie assinado a validação é pura
+criptografia local — nenhuma rede envolvida. Para dados de sessão pequenos
+(Discord ID + username + avatar URL) o cookie é a escolha certa.
+
+**Formato do cookie:**
+```
+base64url(JSON) + "." + base64url(HMAC-SHA256(base64url(JSON), SECRET))
+```
+
+A verificação usa `hmac.Equal` em vez de `==` — diferença crítica: `==` em Go para
+strings faz comparação de curto-circuito e vaza informação de tempo (timing attack).
+`hmac.Equal` sempre compara os dois valores inteiros em tempo constante.
+
+**Por que dois cookies (`bio_sess` e `bio_oauth_state`):**
+O `bio_oauth_state` é descartado após um único uso (padrão CSRF one-time-token).
+Separar permite restringir seu `Path` a `/auth`, limitando exposição. O `bio_sess`
+é o token de longa duração (7 dias) acessível em todo o site.
+
+---
+
+### `internal/handlers/auth.go`
+
+**Por que OAuth2 implementado manualmente e não com `golang.org/x/oauth2`:**
+A biblioteca `golang.org/x/oauth2` é ótima para produção mas abstrai demais para
+fins didáticos. Implementar manualmente os dois passos expõe o protocolo:
+
+```
+Passo 1 — Authorization Request (redirecionamento):
+  GET discord.com/oauth2/authorize?client_id=...&state=...&scope=identify
+
+Passo 2 — Token Exchange (POST server-to-server):
+  POST discord.com/api/oauth2/token
+  Content-Type: application/x-www-form-urlencoded
+  Body: grant_type=authorization_code&code=...&redirect_uri=...
+
+Passo 3 — Resource Request:
+  GET discord.com/api/users/@me
+  Authorization: Bearer <access_token>
+```
+
+O `Content-Type: application/x-www-form-urlencoded` no token exchange é uma
+exigência da spec OAuth2 (RFC 6749 §4.1.3) — não JSON. Isso frequentemente
+surpreende quem vê OAuth2 pela primeira vez.
+
+**Por que `discordHTTPClient` com timeout explícito:**
+`http.DefaultClient` não tem timeout. Uma chamada ao Discord com `http.DefaultClient`
+pode bloquear uma goroutine indefinidamente se o servidor demorar. Com um `*http.Client`
+próprio com `Timeout: 10s`, o pior caso é 10 segundos, não infinito.
+
+**Por que `UpdateItem` com `if_not_exists` no `UpsertProfile`:**
+`PutItem` substitui o item inteiro — um segundo login zeraria o campo `bio` que o
+usuário preencheu. `UpdateItem` com `if_not_exists(createdAt, :n)` atualiza apenas
+os campos desejados e só cria `createdAt` se ainda não existir, tornando a operação
+verdadeiramente idempotente.
+
+---
+
+### `internal/handlers/profile.go`
+
+**Por que retornar JSON puro em vez de renderizar HTML:**
+Separar API (JSON) de apresentação (HTML/frontend) é a arquitetura correta para um
+projeto que eventualmente terá um frontend React/Next.js. O servidor Go não precisa
+saber nada sobre CSS ou templates — ele serve dados, o cliente renderiza.
+
+---
+
+### `internal/repository/profile.go`
+
+**Single Query = todos os dados do perfil:**
+```
+PK = USER#alice → retorna: PROFILE#alice, LINK#twitter, LINK#riot, COMMENT#...
+```
+
+DynamoDB ordena os itens pelo SK lexicograficamente na resposta do Query. Como os
+comentários têm SK = `COMMENT#<RFC3339>#<id>`, eles chegam **em ordem cronológica**
+sem nenhum `sort` em memória — a ordenação vem grátis do banco.
+
+**Por que `switch` em vez de `if-else` no loop de desserialização:**
+Em Go, `switch` com múltiplos `case` é mais legível que `if-else if-else if`. Mais
+importante: o compilador gera uma jump table quando os cases são strings constantes
+— O(1) em vez de O(n) verificações. Com dezenas de itens por usuário, isso importa.
+
+---
+
+## 4c. `pkg/riotclient/` — Worker Pool (ponto central de concorrência)
+
+### `pkg/riotclient/client.go`
+
+**Por que `golang.org/x/time/rate` e não um ticker manual:**
+O token bucket de `rate.NewLimiter(15, 5)` significa: reponha 15 tokens por segundo,
+com burst máximo de 5. `limiter.Wait(ctx)` bloqueia a goroutine até um token estar
+disponível — sem `time.Sleep`, sem busy-polling, sem goroutine desperdiçada. O `ctx`
+garante que um cancelamento de contexto desbloqueie a espera imediatamente.
+
+Token bucket vs. leaky bucket:
+- **Token bucket** (o que usamos): permite bursts curtos (até `burst` tokens) e depois
+  volta à taxa sustentada. Ideal para APIs que aceitam pequenas rajadas ocasionais.
+- **Leaky bucket**: processa a taxa exata, sem bursts. Mais justo mas menos eficiente
+  para cargas irregulares.
+
+**Por que `X-Riot-Token` e não `Authorization: Bearer`:**
+A Riot API usa um header customizado `X-Riot-Token` em vez do padrão OAuth2. Isso
+é uma decisão de design deles — não há razão técnica especial, mas o código precisa
+refletir a API exata.
+
+**Por que `errors.Is` é o padrão correto para verificar erros sentinela:**
+
+```go
+// ✓ Correto — funciona mesmo com erros encapsulados (fmt.Errorf("...: %w", err))
+if errors.Is(err, riotclient.ErrNotFound) { ... }
+
+// ✗ Frágil — quebra se o erro foi wrapped em algum nível
+if err.Error() == "riotclient: account not found" { ... }
+```
+
+### `pkg/riotclient/workerpool.go`
+
+**O padrão fan-out / fan-in com canais:**
+
+```
+                     ┌─ worker 1 ─┐
+Submit → jobs chan ──┤─ worker 2 ─├──→ results chan → Results()
+                     └─ worker N ─┘
+```
+
+Cada worker é uma goroutine que lê do canal `jobs` e escreve no canal `results`.
+O canal é a fronteira de sincronização — não há mutexes, não há variáveis globais.
+
+**Por que `sync.WaitGroup` e não apenas fechar `results`:**
+`wg.Wait()` garante que todas as goroutines terminaram *antes* de fechar o canal
+`results`. Fechar um canal com goroutines ainda escrevendo nele causa `panic: send on
+closed channel`. O WaitGroup é o mecanismo correto para esperar N goroutines.
+
+**O padrão double-select no worker:**
+```go
+select {
+case <-ctx.Done():       // sair se contexto cancelado
+    return
+case job, ok := <-wp.jobs:
+    if !ok { return }    // sair se canal fechado (Shutdown chamado)
+    result := wp.process(ctx, job)
+    select {
+    case wp.results <- result:  // enviar resultado
+    case <-ctx.Done():          // ou sair se ctx cancelado enquanto esperava
+        return
+    }
+}
+```
+
+O select interno no envio do resultado é necessário porque `wp.results <- result`
+pode bloquear se o consumidor estiver lento. Sem o `case <-ctx.Done()` interno,
+cancelar o contexto não seria suficiente para parar o worker — ele ficaria bloqueado
+tentando enviar para um canal não consumido.
+
+**Por que `Shutdown()` fecha `jobs` e não envia um sinal especial:**
+Fechar um canal é o idioma Go para "não haverá mais valores". Qualquer goroutine
+fazendo `range` ou verificando `ok` no receive (`job, ok := <-jobs`) detecta o
+fechamento imediatamente. É a forma idiomática de finalizar múltiplos consumidores
+com uma única operação.
 
 ---
 
@@ -336,6 +511,33 @@ gigantes.
 ---
 
 ## 8. Histórico de decisões
+
+### 2026-02-26 — Auth + CRUD + Worker Pool (v0.2.0)
+
+**Contexto:** fundação pronta, primeira iteração de funcionalidade real.
+
+**Decisão 1: OAuth2 sem `golang.org/x/oauth2`.**
+O fluxo do Discord é apenas 2 chamadas HTTP POST/GET. Implementar manualmente
+expõe a mecânica do protocolo (form-encoded body, Bearer token, state CSRF) em vez
+de esconder atrás de abstrações. Adicionaremos a lib quando precisarmos de refresh
+automático de tokens.
+
+**Decisão 2: `UpdateItem` + `if_not_exists` para upsert do perfil.**
+A alternativa `PutItem` sobrescreve o item inteiro. Usuário que personalizou o `bio`
+perderia os dados a cada login. `UpdateItem` é a ferramenta certa para "mesclar"
+dados novos com campos existentes sem ler o item antes.
+
+**Decisão 3: Sessão stateless (signed cookie) sem Redis/DynamoDB.**
+Para um MVP não há justificativa para adicionar um segundo banco (Redis) ou uma
+leitura de DynamoDB por requisição só para validar sessão. A sessão contém apenas
+dados não-sensíveis (username, avatar URL) — não tokens OAuth2.
+
+**Decisão 4: Worker Pool com 3 goroutines como padrão.**
+Riot API dev key: 20 req/s. Com 3 workers e o token bucket em 15 req/s, cada worker
+opera em ~5 req/s médio. Suficiente para atualizar perfis em background sem risco de
+rate limiting. Número configurável ao construir o pool.
+
+---
 
 ### 2026-02-26 — Setup inicial (v0.1.0)
 
