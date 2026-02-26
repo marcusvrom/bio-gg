@@ -1,0 +1,14 @@
+# Binaries
+bin/
+*.exe
+*.out
+
+# Environment variables (never commit real secrets)
+.env
+
+# Go workspace
+vendor/
+
+# IDE
+.vscode/
+.idea/
