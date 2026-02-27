@@ -10,12 +10,17 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/joho/godotenv"
 
 	"github.com/marcusvrom/bio-gg/internal/config"
 	"github.com/marcusvrom/bio-gg/internal/repository"
 )
 
 func main() {
+	// Load .env if present — allows `make migrate` to work without
+	// manually exporting variables in the shell first.
+	_ = godotenv.Load()
+
 	cfg := config.Load()
 
 	db, err := repository.NewDynamoClient(cfg)

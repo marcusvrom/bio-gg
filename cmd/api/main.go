@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/joho/godotenv"
 
 	"github.com/marcusvrom/bio-gg/internal/config"
 	"github.com/marcusvrom/bio-gg/internal/handlers"
@@ -18,6 +19,10 @@ import (
 )
 
 func main() {
+	// Load .env if it exists — silently ignored in production where env vars
+	// come from IAM / ECS task definitions, not a file.
+	_ = godotenv.Load()
+
 	cfg := config.Load()
 
 	db, err := repository.NewDynamoClient(cfg)

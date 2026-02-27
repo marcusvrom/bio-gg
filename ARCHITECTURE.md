@@ -512,6 +512,29 @@ gigantes.
 
 ## 8. Histórico de decisões
 
+### 2026-02-27 — Correção de travamento no `make migrate` (hotfix)
+
+**Sintoma:** `make migrate` ficava travado sem retornar erro.
+
+**Causa 1 — `.env` não carregado automaticamente.**
+O Makefile executa `go run ./cmd/migrate` sem `source .env`. Variáveis não
+exportadas no shell não chegam ao processo. Solução: `godotenv.Load()` no início de
+ambos os entrypoints. O `godotenv` ignora silenciosamente a ausência do arquivo,
+então não quebra em produção onde as vars vêm da IAM Role/ECS.
+
+**Causa 2 — Comentários inline no `.env.example`.**
+Linhas como `ENV=local   # "local" | "production"` explodem quando lidas com
+`export $(cat .env | xargs)` — o shell não interpreta o `#` como comentário nesse
+contexto. Solução: comentários sempre em linha própria.
+
+**Causa 3 — AWS SDK retenta conexão recusada com backoff exponencial.**
+Sem Docker rodando, `localhost:8000` retorna `connection refused` imediatamente,
+mas o SDK faz 3 tentativas com delay crescente (~15s total). Parece travamento.
+Solução: `HTTPClient` com `Timeout: 3s` nas options do cliente DynamoDB — falha
+visível em 3 segundos em vez de retry silencioso por 15s.
+
+---
+
 ### 2026-02-26 — Auth + CRUD + Worker Pool (v0.2.0)
 
 **Contexto:** fundação pronta, primeira iteração de funcionalidade real.

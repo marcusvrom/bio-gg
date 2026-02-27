@@ -3,6 +3,8 @@ package repository
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -47,7 +49,16 @@ func NewDynamoClient(cfg *config.Config) (*DynamoClient, error) {
 
 	// BaseEndpoint overrides the endpoint for local DynamoDB (Docker container).
 	// When empty the SDK uses the real AWS endpoint.
-	dynamoOpts := []func(*dynamodb.Options){}
+	//
+	// HTTPClient with a short dial timeout: when DynamoDB Local is not running,
+	// the SDK normally retries with exponential backoff (~15s total).  A 3-second
+	// timeout per attempt makes the failure obvious and immediate instead of
+	// appearing frozen.
+	dynamoOpts := []func(*dynamodb.Options){
+		func(o *dynamodb.Options) {
+			o.HTTPClient = &http.Client{Timeout: 3 * time.Second}
+		},
+	}
 	if cfg.DynamoDBEndpoint != "" {
 		dynamoOpts = append(dynamoOpts, func(o *dynamodb.Options) {
 			o.BaseEndpoint = aws.String(cfg.DynamoDBEndpoint)
